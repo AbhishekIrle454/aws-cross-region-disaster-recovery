@@ -8,9 +8,18 @@ log() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_FILE"
 }
 
-log "=== Starting Multi-Instance DR Backup & Replication ==="
+send_email() {
+    local SUBJECT="$1"
+    local BODY="$2"
+    if [[ -n "${ALERT_EMAIL:-}" ]] && command -v msmtp >/dev/null 2>&1; then
+        printf "To: %s\nSubject: %s\n\n%s\n" "$ALERT_EMAIL" "$SUBJECT" "$BODY" | msmtp "$ALERT_EMAIL" || true
+    fi
+}
 
-# 1. Sabhi running instances ki list nikalna jinpar DR-Enabled=true tag hai
+trap 'send_email "[ALERT] AWS DR Backup FAILED" "Backup failed at $(date). Check logs: $LOG_FILE"' ERR
+
+log "=== Starting Multi-Instance DR Backup, Replication & Retention ==="
+
 INSTANCE_IDS=$(aws ec2 describe-instances \
     --region "$PRIMARY_REGION" \
     --filters "Name=tag:${TAG_KEY},Values=${TAG_VALUE}" "Name=instance-state-name,Values=running" \
@@ -18,15 +27,14 @@ INSTANCE_IDS=$(aws ec2 describe-instances \
     --output text)
 
 if [[ -z "$INSTANCE_IDS" ]]; then
-    log "ERROR: Koi bhi running instance nahi mila tag ${TAG_KEY}=${TAG_VALUE} ke saath."
+    log "ERROR: Koi running instance nahi mila."
     exit 1
 fi
 
-log "Target Instances Found: $INSTANCE_IDS"
-
 declare -A DR_SNAP_MAP
+SUMMARY_LINES=""
+DELETED_COUNT=0
 
-# 2. Har ek instance ke liye loop chalana
 for INST_ID in $INSTANCE_IDS; do
     INST_NAME=$(aws ec2 describe-instances \
         --region "$PRIMARY_REGION" \
@@ -35,7 +43,6 @@ for INST_ID in $INSTANCE_IDS; do
         --output text)
     [[ "$INST_NAME" == "None" || -z "$INST_NAME" ]] && INST_NAME="$INST_ID"
 
-    # Root Device Name (/dev/sda1 ya /dev/xvda) aur Volume ID dynamically fetch karna
     ROOT_DEVICE=$(aws ec2 describe-instances \
         --region "$PRIMARY_REGION" \
         --instance-ids "$INST_ID" \
@@ -48,8 +55,6 @@ for INST_ID in $INSTANCE_IDS; do
         --query "Reservations[0].Instances[0].BlockDeviceMappings[?DeviceName=='${ROOT_DEVICE}'].Ebs.VolumeId | [0]" \
         --output text)
 
-    log "[$INST_NAME | $INST_ID] Root Device: $ROOT_DEVICE | Volume: $VOLUME_ID"
-
     DESC="DR-${INST_NAME}-$(date +%Y%m%d-%H%M)"
     SNAP_ID=$(aws ec2 create-snapshot \
         --region "$PRIMARY_REGION" \
@@ -59,10 +64,9 @@ for INST_ID in $INSTANCE_IDS; do
         --query "SnapshotId" \
         --output text)
 
-    log "[$INST_NAME] Primary Snapshot created: $SNAP_ID. Waiting..."
+    log "[$INST_NAME] Primary Snapshot: $SNAP_ID. Waiting..."
     aws ec2 wait snapshot-completed --region "$PRIMARY_REGION" --snapshot-ids "$SNAP_ID"
 
-    # Secondary Region (Singapore) mein metadata tags ke saath copy karna
     DR_SNAP_ID=$(aws ec2 copy-snapshot \
         --region "$DR_REGION" \
         --source-region "$PRIMARY_REGION" \
@@ -72,16 +76,40 @@ for INST_ID in $INSTANCE_IDS; do
         --query "SnapshotId" \
         --output text)
 
-    log "[$INST_NAME] Replicating to $DR_REGION -> DR Snapshot: $DR_SNAP_ID"
+    log "[$INST_NAME] Replicating to $DR_REGION -> $DR_SNAP_ID"
     DR_SNAP_MAP["$INST_NAME"]="$DR_SNAP_ID"
+    SUMMARY_LINES="${SUMMARY_LINES}\n- ${INST_NAME} -> DR Snapshot: ${DR_SNAP_ID}"
+
+    # Purane snapshots delete karna (Sirf latest RETENTION_COUNT rakhna)
+    for REG in "$PRIMARY_REGION" "$DR_REGION"; do
+        ALL_SNAPS=$(aws ec2 describe-snapshots \
+            --region "$REG" \
+            --owner-ids self \
+            --filters "Name=tag:DR-Managed,Values=true" "Name=tag:SourceInstanceId,Values=${INST_ID}" "Name=status,Values=completed" \
+            --query "Snapshots | sort_by(@, &StartTime) | [*].SnapshotId" \
+            --output text)
+
+        SNAP_ARRAY=($ALL_SNAPS)
+        TOTAL=${#SNAP_ARRAY[@]}
+
+        if (( TOTAL > RETENTION_COUNT )); then
+            TO_DELETE=$(( TOTAL - RETENTION_COUNT ))
+            for (( i=0; i<TO_DELETE; i++ )); do
+                OLD_SNAP="${SNAP_ARRAY[$i]}"
+                log "[$INST_NAME] Deleting old snapshot in $REG: $OLD_SNAP"
+                aws ec2 delete-snapshot --region "$REG" --snapshot-id "$OLD_SNAP"
+                DELETED_COUNT=$((DELETED_COUNT + 1))
+            done
+        fi
+    done
 done
 
-# 3. Sabhi DR snapshots ke complete hone ka wait karna
 for INST_NAME in "${!DR_SNAP_MAP[@]}"; do
     SNAP="${DR_SNAP_MAP[$INST_NAME]}"
-    log "Waiting for $INST_NAME replica ($SNAP) to finish in $DR_REGION..."
     aws ec2 wait snapshot-completed --region "$DR_REGION" --snapshot-ids "$SNAP"
-    log "[$INST_NAME] Replication Verified!"
 done
 
-log "=== ALL INSTANCES REPLICATED SUCCESSFULLY! ==="
+log "=== BACKUP, REPLICATION & RETENTION COMPLETE! ==="
+
+EMAIL_BODY=$(printf "AWS DR Backup & Replication Completed.\n\nProtected Instances:%b\n\nRetention Summary:\n- Kept latest %s snapshots per region\n- Deleted %s old snapshot(s)" "$SUMMARY_LINES" "$RETENTION_COUNT" "$DELETED_COUNT")
+send_email "[SUCCESS] AWS DR Backup & Retention Report" "$EMAIL_BODY"

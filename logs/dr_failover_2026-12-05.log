@@ -1,0 +1,7 @@
+[2026-12-05 09:46:10] === INITIATING DISASTER RECOVERY DRILL ===
+[2026-12-05 09:48:18] === INITIATING DISASTER RECOVERY DRILL ===
+[2026-12-05 09:48:23] Recovering [Primary-Production-Server] | Snapshot: snap-05b6c0bb330f21727 | RootDevice: /dev/sda1
+[2026-12-05 09:48:46] [Primary-Production-Server] Failover Server UP -> IP: 47.129.14.56
+[2026-12-05 09:48:46] Verifying HTTP/Port-22 reachability for [Primary-Production-Server] at 47.129.14.56 ...
+[2026-12-05 09:49:14] === HEALTH CHECK PASSED for [Primary-Production-Server] at 47.129.14.56 ===
+[2026-12-05 09:49:14] === DR DRILL COMPLETE! Total RTO: 56 seconds ===
